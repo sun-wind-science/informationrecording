@@ -5,6 +5,7 @@ const typeLabels = {
   article: "文章",
   video_link: "视频链接",
   local_video: "本地视频",
+  file: "本地文件",
   text: "文本"
 };
 
@@ -14,12 +15,12 @@ const state = {
   selectedId: null,
   focusMode: false,
   filters: { q: "", status: "all", type: "all" },
-  health: { openaiConfigured: false },
-  busy: false,
+  health: { openaiConfigured: false, model: "" },
   error: ""
 };
 
 const app = document.querySelector("#app");
+let captureTab = "link";
 
 async function api(path, options = {}) {
   const response = await fetch(path, options);
@@ -46,6 +47,7 @@ async function loadResources() {
 async function selectResource(id) {
   state.selectedId = id;
   state.bundle = await api(`/api/resources/${id}`);
+  state.error = "";
   render();
 }
 
@@ -67,20 +69,20 @@ function sidebarTemplate() {
         <div class="brand-mark">${icon("brain")}</div>
         <div>
           <h1>资源消化工作台</h1>
-          <p>${state.health.openaiConfigured ? "GPT 已连接" : "本地模式 · GPT 未配置"}</p>
+          <p>${state.health.openaiConfigured ? `GPT 已配置 · ${escapeHtml(state.health.model)}` : "本地模式 · GPT 未配置"}</p>
         </div>
       </div>
       <form class="capture" id="capture-form">
         <div class="segmented">
           ${segmentButton("link", "link", "保存链接")}
           ${segmentButton("article", "book", "粘贴文章")}
-          ${segmentButton("video", "upload", "上传视频")}
+          ${segmentButton("upload", "upload", "上传文件")}
           ${segmentButton("text", "note", "粘贴文本")}
         </div>
         <input name="title" placeholder="标题，可留空" />
         <input name="url" placeholder="复制链接粘贴到这里" />
         <textarea name="content" class="hidden" placeholder="正文、摘录或你想消化的材料"></textarea>
-        <input name="file" class="hidden" type="file" accept="video/*" />
+        <input name="file" class="hidden" type="file" />
         <input name="tags" placeholder="标签，用逗号分隔" />
         <button class="primary">${icon("plus")} 加入 Inbox</button>
       </form>
@@ -100,8 +102,6 @@ function sidebarTemplate() {
     </aside>
   `;
 }
-
-let captureTab = "link";
 
 function segmentButton(tab, iconName, title) {
   return `<button type="button" class="${captureTab === tab ? "active" : ""}" data-tab="${tab}" title="${title}">${icon(iconName)}</button>`;
@@ -128,11 +128,12 @@ function libraryTemplate() {
 function resourceCard(resource) {
   return `
     <button class="resource-card ${resource.id === state.selectedId ? "active" : ""}" data-id="${resource.id}">
-      <div class="type-icon">${resource.type.includes("video") ? icon("video") : icon("book")}</div>
+      <div class="type-icon">${resource.type.includes("video") ? icon("video") : resource.type === "file" ? icon("file") : icon("book")}</div>
       <div>
         <strong>${escapeHtml(resource.title)}</strong>
         <p>${escapeHtml(resource.source_platform || resource.url || "本地材料")}</p>
         <div class="meta">
+          <span>${escapeHtml(typeLabels[resource.type] || resource.type)}</span>
           <span>${resource.status}</span>
           ${resource.tags.slice(0, 3).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}
         </div>
@@ -149,17 +150,18 @@ function detailTemplate() {
     <section class="detail ${state.focusMode ? "detail-focus" : ""}">
       <div class="detail-header">
         <div>
-          <p class="eyebrow">${escapeHtml(resource.type.replace("_", " "))}</p>
+          <p class="eyebrow">${escapeHtml(typeLabels[resource.type] || resource.type)}</p>
           <input class="title-input" id="title-input" value="${escapeAttr(resource.title)}" />
         </div>
         <select id="status-select">${statusOptions.map((status) => `<option ${resource.status === status ? "selected" : ""}>${status}</option>`).join("")}</select>
       </div>
       <div class="content-viewer">
-        ${resource.file_path ? `<video src="${resource.file_path}" controls></video>` : ""}
+        ${filePreview(resource)}
         ${resource.url ? `<a class="external-link" href="${escapeAttr(resource.url)}" target="_blank" rel="noreferrer">${icon("play")} 打开原始资源</a>` : ""}
-        <textarea class="content-editor" id="content-editor" placeholder="粘贴文章正文、视频字幕、关键摘录或你自己的理解。GPT 消化只会基于这里和你导入的聊天片段工作。">${escapeHtml(resource.content || "")}</textarea>
+        <textarea class="content-editor" id="content-editor" placeholder="粘贴文章正文、视频字幕、关键摘录或你自己的理解。GPT 消化只会基于这里、笔记和你导入的聊天片段工作。">${escapeHtml(resource.content || "")}</textarea>
       </div>
       <div class="coach-panel">
+        ${gptHint()}
         <div class="coach-controls">
           <select id="digest-mode">
             <option value="overview">总体消化</option>
@@ -194,6 +196,23 @@ function detailTemplate() {
       </div>
     </section>
   `;
+}
+
+function filePreview(resource) {
+  if (!resource.file_path) return "";
+  if (resource.type === "local_video") return `<video src="${escapeAttr(resource.file_path)}" controls></video>`;
+  return `
+    <a class="external-link" href="${escapeAttr(resource.file_path)}" target="_blank" rel="noreferrer">
+      ${icon("file")} 打开/下载本地文件
+    </a>
+  `;
+}
+
+function gptHint() {
+  if (!state.health.openaiConfigured) {
+    return `<p class="hint">GPT 未配置：复制 .env.example 为 .env，填入 OPENAI_API_KEY 后重启服务，按钮才会真正生成内容。</p>`;
+  }
+  return `<p class="hint">GPT 接口：${escapeHtml(state.health.openaiBaseUrl || "https://api.openai.com/v1")}。如果生成超时，请在 .env 设置可访问的 OPENAI_BASE_URL。</p>`;
 }
 
 function bindEvents() {
@@ -233,37 +252,42 @@ function bindEvents() {
 function syncCaptureInputs() {
   const form = document.querySelector("#capture-form");
   if (!form) return;
-  form.url.classList.toggle("hidden", captureTab === "video" || captureTab === "text");
+  form.url.classList.toggle("hidden", captureTab === "upload" || captureTab === "text");
   form.content.classList.toggle("hidden", !(captureTab === "article" || captureTab === "text"));
-  form.file.classList.toggle("hidden", captureTab !== "video");
+  form.file.classList.toggle("hidden", captureTab !== "upload");
 }
 
 async function submitCapture(event) {
   event.preventDefault();
+  state.error = "";
   const form = event.currentTarget;
-  if (captureTab === "video") {
-    const body = new FormData();
-    body.set("title", form.title.value);
-    body.set("tags", form.tags.value);
-    if (form.file.files[0]) body.set("file", form.file.files[0]);
-    const created = await api("/api/resources/upload", { method: "POST", body });
-    state.selectedId = created.resource.id;
-  } else {
-    const created = await api("/api/resources", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: form.title.value,
-        url: form.url.value,
-        content: form.content.value,
-        tags: form.tags.value,
-        type: captureTab === "article" ? "article" : captureTab === "text" ? "text" : undefined
-      })
-    });
-    state.selectedId = created.resource.id;
+  try {
+    if (captureTab === "upload") {
+      const body = new FormData();
+      body.set("title", form.title.value);
+      body.set("tags", form.tags.value);
+      if (form.file.files[0]) body.set("file", form.file.files[0]);
+      const created = await api("/api/resources/upload", { method: "POST", body });
+      state.selectedId = created.resource.id;
+    } else {
+      const created = await api("/api/resources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: form.title.value,
+          url: form.url.value,
+          content: form.content.value,
+          tags: form.tags.value,
+          type: captureTab === "article" ? "article" : captureTab === "text" ? "text" : undefined
+        })
+      });
+      state.selectedId = created.resource.id;
+    }
+    form.reset();
+    await loadResources();
+  } catch (error) {
+    state.error = error.message;
   }
-  form.reset();
-  await loadResources();
   render();
 }
 
@@ -297,7 +321,9 @@ async function submitChild(event, child) {
 async function createDigest() {
   if (!state.bundle?.resource) return;
   state.error = "";
-  document.querySelector("#digest-button").textContent = "生成中";
+  const button = document.querySelector("#digest-button");
+  button.disabled = true;
+  button.textContent = "生成中...";
   try {
     state.bundle = await api(`/api/resources/${state.bundle.resource.id}/digest`, {
       method: "POST",
@@ -324,6 +350,7 @@ function icon(name) {
     book: "M4 19.5c0-1.4 1.1-2.5 2.5-2.5h13.5M4 4.5c0-1.4 1.1-2.5 2.5-2.5h13.5v20h-13.5c-1.4 0-2.5-1.1-2.5-2.5v-15Z",
     brain: "M9 3c-2 0-3.5 1.5-3.5 3.5 0 .5.1 1 .3 1.4-1.6.5-2.8 2-2.8 3.8 0 1.4.8 2.7 1.9 3.4-.2.4-.4.9-.4 1.4 0 2 1.5 3.5 3.5 3.5 1.1 0 2-.5 2.6-1.2M15 3c2 0 3.5 1.5 3.5 3.5 0 .5-.1 1-.3 1.4 1.6.5 2.8 2 2.8 3.8 0 1.4-.8 2.7-1.9 3.4.2.4.4.9.4 1.4 0 2-1.5 3.5-3.5 3.5-1.1 0-2-.5-2.6-1.2M12 4v16",
     check: "M20 6 9 17l-5-5",
+    file: "M14 2h-8a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-12zM14 2v6h6",
     filter: "M3 5h18M6 12h12M10 19h4",
     focus: "M4 9v-5h5M20 9v-5h-5M4 15v5h5M20 15v5h-5",
     inbox: "M22 12h-6l-2 3h-4l-2-3h-6M5 5h14l3 7v7h-20v-7l3-7Z",
@@ -341,7 +368,7 @@ function icon(name) {
 }
 
 function emptyState() {
-  return `<div class="empty-state">${icon("inbox")}<strong>还没有资源</strong><p>把链接、文章、视频或文本放进 Inbox，开始主动消化。</p></div>`;
+  return `<div class="empty-state">${icon("inbox")}<strong>还没有资源</strong><p>把链接、文章、视频、文件或文本放进 Inbox，开始主动消化。</p></div>`;
 }
 
 function escapeHtml(value) {

@@ -78,6 +78,7 @@ input:focus, textarea:focus, select:focus { border-color: #357863; box-shadow: 0
 .mini-form { align-content: start; border-top: 1px solid #d7dfd8; padding-top: 14px; }
 .saved { border: 1px solid #d7dfd8; border-radius: 8px; background: #fbfcfa; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .error { color: #a33c29; background: #fff1ed; border: 1px solid #f1c2b8; border-radius: 8px; padding: 10px; }
+.hint { color: #4f5d57; background: #f1f6f3; border: 1px solid #d4e2d8; border-radius: 8px; padding: 10px; }
 .empty-state, .empty-detail { min-height: 220px; display: grid; place-items: center; align-content: center; text-align: center; gap: 8px; color: #52615b; }
 
 @media (max-width: 1180px) {

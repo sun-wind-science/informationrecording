@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, normalize } from "node:path";
+import { basename, dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -22,7 +22,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS resources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('link', 'article', 'video_link', 'local_video', 'text')),
+    type TEXT NOT NULL CHECK (type IN ('link', 'article', 'video_link', 'local_video', 'file', 'text')),
     status TEXT NOT NULL DEFAULT 'Inbox' CHECK (status IN ('Inbox', 'Processing', 'Reviewed', 'Archived')),
     url TEXT,
     source_platform TEXT,
@@ -54,6 +54,8 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 `);
+migrateResourceTypeCheck();
+migrateChildForeignKeys();
 
 if (process.argv.includes("--check")) {
   console.log("Schema OK");
@@ -71,15 +73,18 @@ createServer(async (req, res) => {
     sendJson(res, 500, { error: error.message || "Internal server error" });
   }
 }).listen(port, "127.0.0.1", () => {
-  console.log(`个人资源消化工作台: http://127.0.0.1:${port}`);
-  if (!env.OPENAI_API_KEY && !process.env.OPENAI_API_KEY) {
-    console.log("GPT 消化未启用：复制 .env.example 为 .env 并设置 OPENAI_API_KEY。");
-  }
+  console.log(`Resource workbench: http://127.0.0.1:${port}`);
+  if (!apiKey()) console.log("GPT digest is disabled until OPENAI_API_KEY is set in .env.");
 });
 
 async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/health") {
-    return sendJson(res, 200, { ok: true, openaiConfigured: Boolean(apiKey()) });
+    return sendJson(res, 200, {
+      ok: true,
+      openaiConfigured: Boolean(apiKey()),
+      model: modelName(),
+      openaiBaseUrl: openaiBaseUrl()
+    });
   }
 
   if (req.method === "GET" && url.pathname === "/api/resources") {
@@ -127,16 +132,19 @@ async function handleApi(req, res, url) {
 
   if (req.method === "POST" && url.pathname === "/api/resources/upload") {
     const upload = await readMultipart(req);
-    if (!upload.file) return sendJson(res, 400, { error: "Missing file" });
+    if (!upload.file) return sendJson(res, 400, { error: "请选择一个要上传的文件。" });
     const safeExt = extname(upload.file.filename).toLowerCase();
     const storedName = `${Date.now()}-${Math.random().toString(16).slice(2)}${safeExt}`;
     writeFileSync(join(uploadDir, storedName), upload.file.data);
+    const resourceType = isVideoFile(upload.file) ? "local_video" : "file";
     const result = db.prepare(`
       INSERT INTO resources (title, type, status, file_path, source_platform, tags)
-      VALUES (?, 'local_video', 'Inbox', ?, 'local', ?)
+      VALUES (?, ?, 'Inbox', ?, ?, ?)
     `).run(
-      String(upload.fields.title || upload.file.filename || "本地视频").trim(),
+      String(upload.fields.title || upload.file.filename || "本地文件").trim(),
+      resourceType,
       `/uploads/${storedName}`,
+      upload.file.contentType || "local",
       JSON.stringify(parseTags(upload.fields.tags))
     );
     return sendJson(res, 201, getResourceBundle(result.lastInsertRowid));
@@ -200,9 +208,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 201, getResourceBundle(id));
   }
 
-  if (req.method === "POST" && child === "digest") {
-    return await createDigest(req, res, id);
-  }
+  if (req.method === "POST" && child === "digest") return await createDigest(req, res, id);
 
   return sendJson(res, 405, { error: "Method not allowed" });
 }
@@ -210,7 +216,11 @@ async function handleApi(req, res, url) {
 async function createDigest(req, res, id) {
   const bundle = getResourceBundle(id);
   if (!bundle) return sendJson(res, 404, { error: "Resource not found" });
-  if (!apiKey()) return sendJson(res, 400, { error: "OPENAI_API_KEY is not configured. Copy .env.example to .env and set it first." });
+  if (!apiKey()) {
+    return sendJson(res, 400, {
+      error: "GPT 消化没有生成：还没有配置 OPENAI_API_KEY。请复制 .env.example 为 .env，填入 OPENAI_API_KEY 后重启服务。"
+    });
+  }
 
   const requestBody = await readJson(req);
   const mode = String(requestBody.mode || "overview");
@@ -223,26 +233,39 @@ async function createDigest(req, res, id) {
     `资源标题：${resource.title}`,
     `资源类型：${resource.type}`,
     `资源链接：${resource.url || "无"}`,
-    `资源正文/摘录：${resource.content || "用户尚未粘贴正文，请基于标题、链接、笔记和聊天片段谨慎处理。"}`,
+    `本地文件：${resource.file_path || "无"}`,
+    `资源正文/摘录：${resource.content || "用户尚未粘贴正文，请基于标题、链接、文件名、笔记和聊天片段谨慎处理。"}`,
     `用户笔记：${notes || "无"}`,
     `相关 ChatGPT 聊天片段：${chat || "无"}`,
-    "请输出：1. 三句话摘要；2. 核心观点；3. 可能的反方观点；4. 行动项；5. 复看问题；6. 下一步追问建议。"
+    "请用中文输出：1. 三句话摘要；2. 核心观点；3. 可能的反方观点；4. 行动项；5. 复看问题；6. 下一步追问建议。"
   ].join("\n\n");
 
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey()}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: env.OPENAI_MODEL || process.env.OPENAI_MODEL || "gpt-4.1-mini",
-      messages: [{ role: "user", content: prompt }]
-    })
-  });
+  let response;
+  try {
+    response = await fetch(`${openaiBaseUrl()}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey()}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: modelName(),
+        messages: [{ role: "user", content: prompt }]
+      }),
+      signal: AbortSignal.timeout(Number(env.OPENAI_TIMEOUT_MS || process.env.OPENAI_TIMEOUT_MS || 45000))
+    });
+  } catch (error) {
+    return sendJson(res, 502, {
+      error: `GPT 消化没有生成：无法连接 ${openaiBaseUrl()}。请检查网络、代理，或在 .env 设置 OPENAI_BASE_URL 为可访问的 OpenAI 兼容地址。原始错误：${error.cause?.code || error.message}`
+    });
+  }
 
-  const data = await response.json();
-  if (!response.ok) return sendJson(res, response.status, { error: data.error?.message || "OpenAI request failed" });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return sendJson(res, response.status, {
+      error: `GPT 消化没有生成：${data.error?.message || response.statusText || "OpenAI request failed"}`
+    });
+  }
   const digest = data.choices?.[0]?.message?.content || "没有生成内容。";
   db.prepare("INSERT INTO digests (resource_id, mode, body) VALUES (?, ?, ?)").run(id, mode, digest);
   touchResource(id);
@@ -317,22 +340,33 @@ async function readMultipart(req) {
   const contentType = req.headers["content-type"] || "";
   const boundary = contentType.match(/boundary=(.+)$/)?.[1];
   if (!boundary) return { fields: {}, file: null };
-  const body = Buffer.from(await readArrayBuffer(req));
-  const parts = body.toString("binary").split(`--${boundary}`);
+
+  const body = await readArrayBuffer(req);
+  const boundaryBuffer = Buffer.from(`--${boundary}`);
   const fields = {};
   let file = null;
 
-  for (const part of parts) {
-    if (!part.includes("Content-Disposition")) continue;
-    const [rawHeaders, rawContent] = part.split("\r\n\r\n");
-    if (!rawContent) continue;
+  for (const part of splitBuffer(body, boundaryBuffer)) {
+    if (part.length < 4) continue;
+    const headerEnd = part.indexOf(Buffer.from("\r\n\r\n"));
+    if (headerEnd < 0) continue;
+    const rawHeaders = part.subarray(0, headerEnd).toString("latin1");
+    let content = part.subarray(headerEnd + 4);
+    if (content.subarray(0, 2).toString("latin1") === "\r\n") content = content.subarray(2);
+    if (content.subarray(-2).toString("latin1") === "\r\n") content = content.subarray(0, -2);
+    if (content.toString("latin1") === "--") continue;
+
     const name = rawHeaders.match(/name="([^"]+)"/)?.[1];
     const filename = rawHeaders.match(/filename="([^"]*)"/)?.[1];
-    const contentBinary = rawContent.slice(0, -2);
+    const contentTypeMatch = rawHeaders.match(/Content-Type:\s*([^\r\n]+)/i);
     if (filename) {
-      file = { filename, data: Buffer.from(contentBinary, "binary") };
+      file = {
+        filename: basename(filename),
+        contentType: contentTypeMatch?.[1]?.trim() || "application/octet-stream",
+        data: content
+      };
     } else if (name) {
-      fields[name] = Buffer.from(contentBinary, "binary").toString("utf8");
+      fields[name] = content.toString("utf8");
     }
   }
   return { fields, file };
@@ -345,6 +379,19 @@ function readArrayBuffer(req) {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function splitBuffer(buffer, separator) {
+  const parts = [];
+  let start = 0;
+  let index = buffer.indexOf(separator, start);
+  while (index !== -1) {
+    if (index > start) parts.push(buffer.subarray(start, index));
+    start = index + separator.length;
+    index = buffer.indexOf(separator, start);
+  }
+  if (start < buffer.length) parts.push(buffer.subarray(start));
+  return parts;
 }
 
 function servePublic(res, pathname) {
@@ -365,8 +412,7 @@ function safePublicPath(base, pathname) {
 }
 
 function sendStatic(res, filePath) {
-  const type = contentType(filePath);
-  res.writeHead(200, { "Content-Type": type });
+  res.writeHead(200, { "Content-Type": contentType(filePath) });
   createReadStream(filePath).pipe(res);
 }
 
@@ -376,10 +422,20 @@ function contentType(filePath) {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
     ".mov": "video/quicktime"
   }[ext] || "application/octet-stream";
+}
+
+function isVideoFile(file) {
+  return file.contentType.startsWith("video/") || [".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv"].includes(extname(file.filename).toLowerCase());
 }
 
 function loadEnv(path) {
@@ -391,11 +447,91 @@ function loadEnv(path) {
       .filter((line) => line && !line.startsWith("#") && line.includes("="))
       .map((line) => {
         const index = line.indexOf("=");
-        return [line.slice(0, index), line.slice(index + 1)];
+        return [line.slice(0, index), line.slice(index + 1).replace(/^["']|["']$/g, "")];
       })
   );
 }
 
 function apiKey() {
   return env.OPENAI_API_KEY || process.env.OPENAI_API_KEY;
+}
+
+function modelName() {
+  return env.OPENAI_MODEL || process.env.OPENAI_MODEL || "gpt-4.1-mini";
+}
+
+function openaiBaseUrl() {
+  return (env.OPENAI_BASE_URL || process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+}
+
+function migrateResourceTypeCheck() {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'resources'").get();
+  if (!row?.sql || row.sql.includes("'file'")) return;
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+    ALTER TABLE resources RENAME TO resources_old;
+    CREATE TABLE resources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('link', 'article', 'video_link', 'local_video', 'file', 'text')),
+      status TEXT NOT NULL DEFAULT 'Inbox' CHECK (status IN ('Inbox', 'Processing', 'Reviewed', 'Archived')),
+      url TEXT,
+      source_platform TEXT,
+      file_path TEXT,
+      content TEXT,
+      tags TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO resources SELECT * FROM resources_old;
+    DROP TABLE resources_old;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+function migrateChildForeignKeys() {
+  const rows = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('notes', 'digests', 'chat_contexts')").all();
+  if (!rows.some((row) => row.sql?.includes("resources_old"))) return;
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+
+    CREATE TABLE notes_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO notes_new SELECT * FROM notes;
+    DROP TABLE notes;
+    ALTER TABLE notes_new RENAME TO notes;
+
+    CREATE TABLE digests_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO digests_new SELECT * FROM digests;
+    DROP TABLE digests;
+    ALTER TABLE digests_new RENAME TO digests;
+
+    CREATE TABLE chat_contexts_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO chat_contexts_new SELECT * FROM chat_contexts;
+    DROP TABLE chat_contexts;
+    ALTER TABLE chat_contexts_new RENAME TO chat_contexts;
+
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
 }
