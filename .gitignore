@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.local
+data/
+uploads/
+*.log
+npm-debug.log*

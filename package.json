@@ -1,0 +1,11 @@
+{
+  "name": "personal-resource-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --experimental-sqlite server/index.js",
+    "start": "node --experimental-sqlite server/index.js",
+    "check": "node --experimental-sqlite server/index.js --check"
+  }
+}
